@@ -35,7 +35,9 @@ OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 BLOCK = 256 * 1024
 PROGRESS = 4 * 1024 * 1024
 IO_TIMEOUT = 90
-UPLOAD_LIMIT = 600
+# 实测 GitHub 托管运行器到 Gitee 可能每 10 分钟仅传 4 MiB。
+# 只延长持续有数据写入的请求，停滞的单次读写仍由 IO_TIMEOUT 限制。
+UPLOAD_LIMIT = 2 * 60 * 60
 
 
 class Stop(Exception):
