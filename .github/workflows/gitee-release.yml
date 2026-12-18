@@ -1,0 +1,69 @@
+name: 同步 SC17 正式版到 Gitee
+
+on:
+  release:
+    types: [published, released]
+  # 发布时附件可能还没传完，定期检查最新版并补传缺件。
+  schedule:
+    - cron: '23 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 公开正式版标签或 latest
+        default: latest
+        required: true
+        type: string
+      init_repo:
+        description: 首次初始化同名 Gitee 个人公开仓库
+        default: false
+        type: boolean
+      dry_run:
+        description: 仅核对 GitHub 正式版与 APK 签名，跳过 Gitee 和初始化
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-release-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: >-
+      github.repository == 'SANWU5/c17-statusbar' &&
+      !github.event.repository.fork &&
+      (github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease)) &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'schedule' || vars.GITEE_OWNER != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: 仅读取主分支发布脚本
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: .github/scripts/gitee_release.py
+          sparse-checkout-cone-mode: false
+      - name: 仅读取 GitHub 并核验正式版签名
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        env:
+          RELEASE_TAG: ${{ inputs.tag || 'latest' }}
+        shell: bash
+        run: python3 -I -B .github/scripts/gitee_release.py --tag="$RELEASE_TAG"
+      - name: 核验公开 APK，补传并匿名下载比对
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        env:
+          GITEE_OWNER: ${{ vars.GITEE_OWNER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag || 'latest' }}
+          INIT_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.init_repo }}
+        shell: bash
+        run: |
+          set -eu
+          args=(--publish --tag="$RELEASE_TAG")
+          if [[ "$INIT_REPO" == true ]]; then args+=(--init-repo); fi
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--if-missing); fi
+          python3 -I -B .github/scripts/gitee_release.py "${args[@]}"
