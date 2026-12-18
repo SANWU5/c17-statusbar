@@ -6,6 +6,7 @@ python -I gitee_release.py --tag latest [--sdk SDK目录] [--verify-only | --pub
 """
 import argparse
 from hashlib import sha256
+from http.client import IncompleteRead, RemoteDisconnected
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,8 @@ import secrets
 import subprocess
 import sys
 import tempfile
-from urllib.error import HTTPError
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -32,6 +34,10 @@ OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 class Stop(Exception):
     """Only safe, fixed diagnostics may reach the workflow logs."""
+
+
+class Transient(Stop):
+    """A failed write may already have reached the destination."""
 
 
 def require(condition, message):
@@ -65,7 +71,7 @@ def redirect_allowed(url, initial):
     return False
 
 
-def fetch(url, limit=1048576, *, data=None, headers=None, missing=False, asset=False):
+def request_once(url, limit, *, data=None, headers=None, missing=False, asset=False):
     """Never forward credentials, signed download URLs or external error text."""
     initial = url
     for _ in range(5):
@@ -73,7 +79,8 @@ def fetch(url, limit=1048576, *, data=None, headers=None, missing=False, asset=F
                                              "Accept": "*/*" if asset else "application/json",
                                              **(headers or {})})
         try:
-            with HTTP.open(req, timeout=100) as response:
+            timeout = 360 if data and len(data) > 1048576 else 90
+            with HTTP.open(req, timeout=timeout) as response:
                 require(response.status in (200, 201), "服务器返回异常状态")
                 result = response.read(limit + 1)
                 require(len(result) <= limit, "响应超出预期大小")
@@ -87,8 +94,23 @@ def fetch(url, limit=1048576, *, data=None, headers=None, missing=False, asset=F
                     url = urljoin(url, exc.headers["Location"])
                     require(redirect_allowed(url, initial), "拒绝非官方附件跳转")
                     continue
-                raise Stop(f"{urlsplit(initial).netloc} {req.get_method()} 失败，HTTP {exc.code}") from None
+                error = Transient if exc.code in (408, 502, 503, 504) else Stop
+                raise error(f"{urlsplit(initial).netloc} {req.get_method()} 失败，HTTP {exc.code}") from None
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, RemoteDisconnected) as exc:
+            reason = type(getattr(exc, "reason", exc)).__name__
+            raise Transient(f"{urlsplit(initial).netloc} {req.get_method()} 网络中断（{reason}）") from None
     raise Stop("附件跳转次数超限")
+
+
+def fetch(url, limit=1048576, **kwargs):
+    # GET 可以重试。写操作必须先从公开发行版核对是否已经生效。
+    try:
+        return request_once(url, limit, **kwargs)
+    except Transient:
+        if kwargs.get("data") is not None:
+            raise
+        time.sleep(4)
+        return request_once(url, limit, **kwargs)
 
 
 def metadata(url, **kwargs):
@@ -211,6 +233,26 @@ class Gitee:
         copy = fetch(f"{self.site}/{tag}/{name}", len(data), asset=True)
         require(copy == data, "Gitee 匿名下载内容与原件不一致，已停止，未覆盖任何附件")
 
+    def publish_file(self, release, tag, name, data):
+        for attempt in range(2):
+            print(f"上传 {name}（{len(data)} 字节）", flush=True)
+            try:
+                self.upload(release["id"], name, data)
+                break
+            except Transient as exc:
+                print(f"{exc}，重新核对已发布附件", flush=True)
+                time.sleep(8)
+                current = metadata(f"{self.api}/releases/tags/{tag}")
+                require(all(current[k] == release[k] for k in ("id", "tag_name", "prerelease", "name", "body")),
+                        "重试期间发行版发生变化，停止上传")
+                count = sum(a["name"] == name for a in current["assets"])
+                require(count <= 1, "同名附件冲突，不覆盖")
+                if count:
+                    break
+                if attempt:
+                    raise
+        self.verify(tag, name, data)
+
 
 def verify_source(args, tag, apk, assets):
     data = read_source(assets[apk])
@@ -268,8 +310,7 @@ def sync(args):
             "Gitee 发行版编号或标签无效")
     for name, original in files.items():
         if name not in names:
-            g.upload(remote["id"], name, original)
-            g.verify(tag, name, original)
+            g.publish_file(remote, tag, name, original)
     print(f"匿名下载逐字节核对通过 {g.site}/{tag}/{apk}")
 
 
