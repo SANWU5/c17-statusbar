@@ -148,10 +148,9 @@ def checksums(apk, assets):
 
 
 def check_android(data, version, sdk):
-    builds = Path(sdk) / "build-tools"
-    tools = max((p for p in builds.glob("*") if TAG.fullmatch(p.name) and not p.name.startswith("v")),
-                key=lambda p: tuple(map(int, p.name.split("."))), default=None)
-    require(tools, "找不到 Android SDK Build Tools，请设置 ANDROID_HOME 或 --sdk")
+    # 与正式 App 出包工具一致，避免 runner 的最新版改变 apksigner 输出格式。
+    tools = Path(sdk) / "build-tools" / "36.0.0"
+    require(tools.is_dir(), "请安装 Android SDK Build Tools 36.0.0 并设置 ANDROID_HOME 或 --sdk")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "release.apk"
         path.write_bytes(data)
@@ -163,8 +162,9 @@ def check_android(data, version, sdk):
         app = re.search(r"^package: name='([^']+)' versionCode='[0-9]+' versionName='([^']+)'", info, re.M)
         require(app and app.groups() == (PACKAGE, version), "包名或安装包版本与正式版不符")
         signed = run("java", "-jar", tools / "lib" / "apksigner.jar", "verify", "--verbose", "--print-certs")
-        require(re.findall(r"^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-f]+)", signed, re.M) == [CERT]
-                and re.search(r"^Verified using v2 scheme .*: true", signed, re.M), "正式版签名不符")
+        require(re.findall(r"^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-f]+)", signed, re.M) == [CERT],
+                "安装包证书 SHA-256 与 SC17 正式证书不一致")
+        require(re.search(r"^Verified using v2 scheme .*: true", signed, re.M), "正式版 v2 签名未通过")
 
 
 class Gitee:
