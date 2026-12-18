@@ -5,6 +5,7 @@ python -I gitee_release.py --tag latest [--sdk SDK目录] [--verify-only | --pub
 首次创建个人仓库需明确追加 --init-repo。不会同步 Git、覆盖附件或改变仓库权限。
 """
 import argparse
+from contextlib import contextmanager
 from hashlib import sha256
 from http.client import IncompleteRead, RemoteDisconnected
 import json
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,10 @@ PACKAGE = "dev.puitheme.iosstatusbar"
 CERT = "fa5825bd1a0ed867432f71c57bf40ce2445d14f4c961a65edb7157ae040a9966"
 TAG = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+")
 OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+BLOCK = 256 * 1024
+PROGRESS = 4 * 1024 * 1024
+IO_TIMEOUT = 90
+UPLOAD_LIMIT = 600
 
 
 class Stop(Exception):
@@ -51,6 +57,51 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 HTTP = build_opener(NoRedirect)
+
+
+class Upload:
+    """一次定长 multipart 请求。逐块写入，不启用 HTTP chunked，也不拆成多个附件。"""
+    def __init__(self, start, content, end):
+        self.start, self.content, self.end = start, content, end
+        self.length = len(start) + len(content) + len(end)
+        self.deadline = time.monotonic() + UPLOAD_LIMIT
+
+    def check(self, *_):
+        if time.monotonic() >= self.deadline:
+            raise Transient("Gitee 附件上传超出单次请求时限")
+
+    def __iter__(self):
+        self.check()
+        yield self.start
+        for offset in range(0, len(self.content), BLOCK):
+            self.check()
+            yield self.content[offset:offset + BLOCK]
+            sent = min(offset + BLOCK, len(self.content))
+            if sent % PROGRESS == 0:
+                print(f"已发送 {sent // 1048576} MiB", flush=True)
+        self.check()
+        yield self.end
+        if len(self.content) >= BLOCK:
+            print("数据发送完毕，等待 Gitee 响应", flush=True)
+
+
+@contextmanager
+def request_budget(data):
+    # Linux 运行器用进程计时器中断阻塞中的请求。Windows 在逐块写入和收到响应时核对总耗时。
+    upload = isinstance(data, Upload)
+    alarm = upload and hasattr(signal, "setitimer")
+    if alarm:
+        data.check()
+        previous = signal.signal(signal.SIGALRM, data.check)
+        signal.setitimer(signal.ITIMER_REAL, max(0.001, data.deadline - time.monotonic()))
+    try:
+        yield
+        if upload:
+            data.check()
+    finally:
+        if alarm:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def redirect_allowed(url, initial):
@@ -79,8 +130,7 @@ def request_once(url, limit, *, data=None, headers=None, missing=False, asset=Fa
                                              "Accept": "*/*" if asset else "application/json",
                                              **(headers or {})})
         try:
-            timeout = 360 if data and len(data) > 1048576 else 90
-            with HTTP.open(req, timeout=timeout) as response:
+            with request_budget(data), HTTP.open(req, timeout=IO_TIMEOUT) as response:
                 require(response.status in (200, 201), "服务器返回异常状态")
                 result = response.read(limit + 1)
                 require(len(result) <= limit, "响应超出预期大小")
@@ -224,9 +274,10 @@ class Gitee:
         form = (f'--{boundary}\r\nContent-Disposition: form-data; name="access_token"\r\n\r\n'
                 f'{self.token}\r\n--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"'
                 '\r\nContent-Type: application/octet-stream\r\n\r\n').encode("ascii")
+        upload = Upload(form, data, f"\r\n--{boundary}--\r\n".encode("ascii"))
         response = metadata(f"{self.api}/releases/{release_id}/attach_files",
-                            headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
-                            data=form + data + f"\r\n--{boundary}--\r\n".encode("ascii"))
+                            headers={"Content-Type": "multipart/form-data; boundary=" + boundary,
+                                     "Content-Length": str(upload.length)}, data=upload)
         require(response.get("name") == name, "上传附件名称异常，请检查 Gitee 发行版")
 
     def verify(self, tag, name, data):
